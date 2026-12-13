@@ -1,0 +1,68 @@
+name: Daily health post
+
+on:
+  schedule:
+    # 21:00 UTC = the following day at 06:00 Asia/Seoul (KST).
+    - cron: '0 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-post-${{ github.event.repository.default_branch }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  publish:
+    # A manual dispatch on a feature branch must not publish to production.
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Pass context through env, never interpolate branch names into shell code.
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      SITE_URL: ${{ vars.SITE_URL }}
+    steps:
+      - name: Check out the current default branch, not the queued event SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Use the project's fixed npm version and lockfile
+        run: |
+          npm install --global npm@10.9.9
+          npm ci
+
+      - name: Run all offline tests
+        run: npm test
+
+      - name: Generate today's post if a source brief is available
+        # Only this step receives the API key. Missing briefs are a successful
+        # generator skip; safe-push also exits successfully when posts did not change.
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-3.8-flash
+        run: node scripts/generate-post.mjs
+
+      - name: Configure the real automation author
+        # Keep the bot identity. For private Vercel projects, confirm that this
+        # author is permitted by the linked project's team/plan. Resolve access
+        # or use an approved PR flow; never impersonate a human to bypass checks.
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - name: Build, commit generated posts, rebase, rebuild and push
+        # safe-push runs npm run build before committing and after every rebase.
+        # Branch protections still apply: grant approved automation access or use
+        # a reviewed PR workflow rather than weakening rules or forcing a push.
+        run: bash scripts/safe-push.sh
