@@ -45,12 +45,14 @@ jobs:
       - name: Run all offline tests
         run: npm test
 
-      - name: Generate today's post if a source brief is available
-        # Only this step receives the API key. Missing briefs are a successful
-        # generator skip; safe-push also exits successfully when posts did not change.
+      - name: Generate today's post from the brief or the topic pool
+        # Only this step receives the API key. A missing brief is no longer a
+        # skip: the generator picks one reviewed topic from content/topic-pool.json.
+        # safe-push also exits successfully when posts did not change.
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: gemini-3.8-flash
+          GEMINI_MODEL_FALLBACKS: gemini-3.6-flash,gemini-3.5-flash-lite
         run: node scripts/generate-post.mjs
 
       - name: Configure the real automation author
