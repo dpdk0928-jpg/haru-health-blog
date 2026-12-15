@@ -11,10 +11,22 @@ import { fileURLToPath } from 'node:url';
 import MarkdownIt from 'markdown-it';
 
 export const MODEL = 'gemini-3.8-flash';
+// Free-tier quotas are per model, and a busy model answers 503. Daily publishing
+// should not stop for that, so the next model in this list is tried.
+export const FALLBACK_MODELS = ['gemini-3.6-flash', 'gemini-3.5-flash-lite'];
+export const DEFAULT_ATTEMPTS = 2;
+export const DEFAULT_RETRY_DELAY_MS = 5000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 90000;
+export const API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 export const HEALTH_DISCLAIMER = '건강 정보이며 의학적 진단을 대신하지 않습니다';
 export const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CATEGORIES = ['혈당', '혈압', '관절', '수면', '식습관', '생활건강'];
 const MAX_BRIEF_BYTES = 65536;
+const MAX_POOL_BYTES = 262144;
+// A dated brief (content-briefs/<date>.json) always wins. When it is missing,
+// one topic is chosen from this reviewed pool, so the daily post never stops.
+export const DEFAULT_POOL_FILE = 'content/topic-pool.json';
+export const MIN_POOL_TOPICS = 12;
 const MAX_BODY_LENGTH = 60000;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/u;
 const markdown = new MarkdownIt({ html: true, linkify: false });
@@ -232,6 +244,151 @@ export function makeMarkdown({ date, keyword, slug, category, sources, body }) {
   return `${fields.join('\n')}\n`;
 }
 
+export async function readTopicPool(poolPath) {
+  let raw;
+  try { raw = await readFile(poolPath, 'utf8'); }
+  catch (error) {
+    if (error.code === 'ENOENT') return [];
+    fail('POOL_READ', '주제 풀 파일을 읽을 수 없습니다.');
+  }
+  if (Buffer.byteLength(raw, 'utf8') > MAX_POOL_BYTES) {
+    fail('INVALID_POOL', '주제 풀 파일이 크기 제한을 초과했습니다.');
+  }
+  let value;
+  try { value = JSON.parse(raw); }
+  catch { fail('INVALID_POOL', '주제 풀 JSON 형식이 올바르지 않습니다.'); }
+  if (!Array.isArray(value)) fail('INVALID_POOL', '주제 풀의 최상위 값은 배열이어야 합니다.');
+  const seen = new Set();
+  return value.map((entry, index) => {
+    let brief;
+    try { brief = validateBrief(entry); }
+    catch (error) {
+      // A malformed entry would silently change what gets published, so stop.
+      fail('INVALID_POOL', `주제 풀 ${index + 1}번째 항목: ${error instanceof GeneratorError ? error.message : '형식을 확인해 주세요.'}`);
+    }
+    if (seen.has(brief.slug)) fail('INVALID_POOL', `주제 풀에 같은 slug가 두 번 있습니다: ${brief.slug}`);
+    seen.add(brief.slug);
+    return brief;
+  });
+}
+
+/** Published posts as {date, slug} pairs, taken from the file names only. */
+export async function listPublishedPosts(postsDir) {
+  let names;
+  try { names = await readdir(postsDir); }
+  catch (error) {
+    if (error.code === 'ENOENT') return [];
+    fail('POSTS_READ', '게시물 폴더를 읽을 수 없습니다.');
+  }
+  const posts = [];
+  for (const name of names) {
+    const match = /^(\d{4}-\d{2}-\d{2})-(.+)\.md$/u.exec(name);
+    if (match) posts.push({ date: match[1], slug: match[2] });
+  }
+  return posts;
+}
+
+/**
+ * The first pool topic whose slug was never published. When every topic has
+ * been used, the one published longest ago comes back, so topics rotate
+ * instead of repeating within a few days.
+ */
+export function selectTopic(pool, published = []) {
+  if (!Array.isArray(pool) || pool.length === 0) return null;
+  const lastUsed = new Map();
+  for (const { slug, date } of published) {
+    if (typeof slug !== 'string' || typeof date !== 'string') continue;
+    const previous = lastUsed.get(slug);
+    if (previous === undefined || date > previous) lastUsed.set(slug, date);
+  }
+  const unused = pool.find((topic) => !lastUsed.has(topic.slug));
+  if (unused) return unused;
+  return pool.reduce((oldest, topic) => (
+    (lastUsed.get(topic.slug) ?? '') < (lastUsed.get(oldest.slug) ?? '') ? topic : oldest
+  ));
+}
+
+export function parseModelList(value) {
+  const list = String(value ?? '').split(',').map((item) => item.trim()).filter(Boolean);
+  for (const model of list) {
+    if (!/^[a-z0-9][a-z0-9.-]{0,99}$/u.test(model)) fail('INVALID_MODEL', 'GEMINI_MODEL은 올바른 모델 ID여야 합니다.');
+  }
+  return list;
+}
+
+// Transient upstream conditions only: overload, quota, network and timeouts.
+// A 400-class request error or a safety block is final and must not be retried.
+export function isRetryableError(error) {
+  const status = Number(error?.status ?? error?.code);
+  if ([408, 409, 429, 500, 502, 503, 504].includes(status)) return true;
+  const text = `${error?.name ?? ''} ${error?.message ?? ''}`;
+  return /UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|high demand|rate limit|too many requests|timed? ?out|timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed/iu.test(text);
+}
+
+export function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error('request timeout');
+      error.name = 'TimeoutError';
+      reject(error);
+    }, ms);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * The text of one interaction response. The API returns steps; the article is
+ * the concatenated text of the model_output steps.
+ */
+export function extractOutputText(payload) {
+  const parts = [];
+  for (const step of Array.isArray(payload?.steps) ? payload.steps : []) {
+    if (step?.type !== 'model_output') continue;
+    for (const item of Array.isArray(step.content) ? step.content : []) {
+      if (item?.type === 'text' && typeof item.text === 'string') parts.push(item.text);
+    }
+  }
+  return parts.join('\n').trim();
+}
+
+/**
+ * A minimal client for the Interactions API over fetch. The upstream error body
+ * is never kept: only the HTTP status, which decides retry, fallback or failure.
+ */
+export function createGeminiClient({ apiKey, baseUrl = API_BASE, fetchImpl = globalThis.fetch } = {}) {
+  if (typeof fetchImpl !== 'function') fail('API_SETUP', 'fetch를 사용할 수 없습니다.');
+  return {
+    interactions: {
+      async create({ model, input, store = false }) {
+        let response;
+        try {
+          response = await fetchImpl(`${baseUrl}/interactions`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
+            body: JSON.stringify({ model, input, store }),
+          });
+        } catch (error) {
+          // Network failures carry no status; the message says only the kind.
+          const wrapped = new Error('network request failed');
+          wrapped.name = error?.name ?? 'NetworkError';
+          throw wrapped;
+        }
+        if (!response.ok) {
+          const error = new Error(`gemini responded ${response.status}`);
+          error.status = response.status;
+          throw error;
+        }
+        let payload;
+        try { payload = await response.json(); }
+        catch { fail('API_ERROR', 'Gemini 응답을 해석할 수 없습니다.'); }
+        return { output_text: extractOutputText(payload), status: payload?.status };
+      },
+    },
+  };
+}
+
 export async function hasDailyPost(postsDir, date) {
   try {
     return (await readdir(postsDir)).some((name) => name.startsWith(`${date}-`) && name.endsWith('.md'));
@@ -243,10 +400,13 @@ export async function hasDailyPost(postsDir, date) {
 
 /** Root, directories, clock, environment, API client, and logger are injectable. */
 export async function main({ rootDir = DEFAULT_ROOT, briefDir, postsDir, env = process.env,
-  now = new Date(), api, logger = console } = {}) {
+  now = new Date(), api, logger = console, attempts = DEFAULT_ATTEMPTS,
+  retryDelayMs = DEFAULT_RETRY_DELAY_MS, requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) } = {}) {
   const root = path.resolve(rootDir);
   const briefs = path.resolve(root, briefDir ?? env.CONTENT_BRIEF_DIR ?? 'content-briefs');
   const posts = path.resolve(root, postsDir ?? env.POSTS_DIR ?? 'posts');
+  const poolFile = path.resolve(root, env.TOPIC_POOL_FILE ?? DEFAULT_POOL_FILE);
   const date = kstDate(now);
   function skip(reason, message) {
     logger.log(message);
@@ -254,16 +414,19 @@ export async function main({ rootDir = DEFAULT_ROOT, briefDir, postsDir, env = p
   }
   // Check ANY slug before reading a brief or looking up a key.
   if (await hasDailyPost(posts, date)) return skip('daily-existing', `${date}: 당일 글이 있어 일일 1편 생성을 건너뜁니다.`);
-  const brief = await readBrief(date, briefs);
-  if (!brief) return skip('no-brief', `${date}: 날짜별 브리프가 없어 생성을 건너뜁니다.`);
+  const brief = (await readBrief(date, briefs))
+    ?? selectTopic(await readTopicPool(poolFile), await listPublishedPosts(posts));
+  if (!brief) return skip('no-brief', `${date}: 날짜별 브리프와 주제 풀이 모두 없어 생성을 건너뜁니다.`);
+  logger.log(`${date}: 주제 '${brief.keyword}'(${brief.category})로 글을 생성합니다.`);
   const apiKey = env.GEMINI_API_KEY;
   if (typeof apiKey !== 'string' || !apiKey.trim()) {
     return skip('no-key', 'GEMINI_API_KEY가 없어 생성을 건너뜁니다.');
   }
-  const model = env.GEMINI_MODEL || MODEL;
-  if (typeof model !== 'string' || !/^[a-z0-9][a-z0-9.-]{0,99}$/.test(model)) {
-    fail('INVALID_MODEL', 'GEMINI_MODEL은 올바른 모델 ID여야 합니다.');
-  }
+  const primary = env.GEMINI_MODEL || MODEL;
+  const fallbacks = env.GEMINI_MODEL_FALLBACKS === '' ? []
+    : parseModelList(env.GEMINI_MODEL_FALLBACKS ?? FALLBACK_MODELS.join(','));
+  const models = [...new Set([...parseModelList(primary), ...fallbacks])];
+  if (models.length === 0) fail('INVALID_MODEL', 'GEMINI_MODEL은 올바른 모델 ID여야 합니다.');
   try { await mkdir(posts, { recursive: true }); }
   catch { fail('OUTPUT_WRITE', '게시물 폴더를 만들 수 없습니다.'); }
 
@@ -278,21 +441,36 @@ export async function main({ rootDir = DEFAULT_ROOT, briefDir, postsDir, env = p
   }
   try {
     if (await hasDailyPost(posts, date)) return skip('daily-existing', `${date}: 당일 글을 유지합니다.`);
+    // Try the primary model twice before moving on, so a short spike does not
+    // cost the day's post. Nothing from the upstream error is logged or rethrown.
     let interaction;
-    try {
-      let client = api;
-      if (!client) {
-        const { GoogleGenAI } = await import('@google/genai');
-        client = new GoogleGenAI({ apiKey });
+    let usedModel;
+    let client = api;
+    if (!client) client = createGeminiClient({ apiKey });
+    const prompt = buildPrompt({ date, ...brief });
+    let lastRetryable = false;
+    search: for (const model of models) {
+      for (let attempt = 1; attempt <= Math.max(1, attempts); attempt += 1) {
+        try {
+          interaction = await withTimeout(client.interactions.create({
+            model, input: prompt, store: false,
+          }), requestTimeoutMs);
+          usedModel = model;
+          break search;
+        } catch (error) {
+          lastRetryable = isRetryableError(error);
+          if (!lastRetryable) break search;
+          logger.log(`${date}: ${model} 응답이 지연되거나 한도에 걸려 다시 시도합니다 (${attempt}/${attempts}).`);
+          if (attempt < attempts) await sleep(retryDelayMs * attempt);
+        }
       }
-      interaction = await client.interactions.create({
-        model, input: buildPrompt({ date, ...brief }), store: false,
-        generation_config: { max_output_tokens: 8192 },
-      });
-    } catch {
-      // Do not attach the upstream error, response, request, or key. No retry.
-      fail('API_ERROR', 'Gemini 요청에 실패했습니다. 키와 응답 원문은 기록하지 않습니다.');
     }
+    if (!interaction) {
+      fail('API_ERROR', lastRetryable
+        ? 'Gemini 모델이 모두 응답하지 않아 생성을 건너뜁니다. 다음 실행에서 다시 시도합니다.'
+        : 'Gemini 요청에 실패했습니다. 키와 응답 원문은 기록하지 않습니다.');
+    }
+    logger.log(`${date}: ${usedModel} 모델로 본문을 받았습니다.`);
     const result = makeMarkdown({ date, ...brief, body: interaction?.output_text });
     if (await hasDailyPost(posts, date)) return skip('daily-existing', `${date}: 다른 실행의 당일 글을 유지합니다.`);
     const outputPath = path.join(posts, `${date}-${brief.slug}.md`);
@@ -303,7 +481,7 @@ export async function main({ rootDir = DEFAULT_ROOT, briefDir, postsDir, env = p
     }
     logger.log(`${date}: 일일 1편 AI 작성 미검토 초안을 저장했습니다: ${outputPath}`);
     logger.log('출처 URL 검사는 사실 검증이 아닙니다. 공개 전 사람이 주장·출처·개인정보를 검토하세요.');
-    return { status: 'generated', date, outputPath };
+    return { status: 'generated', date, outputPath, model: usedModel, keyword: brief.keyword }; 
   } finally {
     await lock.close();
     try { await unlink(lockPath); } catch (error) {
